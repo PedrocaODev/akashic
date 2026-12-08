@@ -59,7 +59,7 @@ graph TD
 | `akashic-sanitize` | Runs `CodeProfile` and `LogProfile` for Data Sanitization and Format-Preserving Semantic Pseudonymization. |
 | `akashic-embedding` | Defines the `EmbeddingProvider` trait, HTTP client, and local embedding sidecar supervisor. |
 | `akashic-vault` | Parses Google Open Knowledge Format (OKF) v0.2 Vault Nodes, runs four query modes, plans mutations, and manages the Vault Index. |
-| `akashic-lint` | Checks Vault schema rules `L001` through `L012` and custom TOML frontmatter constraints. |
+| `akashic-lint` | Checks Vault schema rules `L001` through `L013` and custom TOML frontmatter constraints. |
 | `akashic-engine` | Extracts Tree-sitter Code Symbols and Code Edges, performs Non-Destructive Ingestion, detects Graph Communities and God Nodes, and computes Blast Radius. |
 | `akashic-rca` | Executes the 6-stage Local-Host Conductor pipeline, Symbolication, Soak Storm Deduplication Gate, and Crystallization into Resolution Nodes. |
 | `akashic-daemon` | Monitors the Gerrit Event Stream, batches Gerrit Event Triggers with adaptive debounce, and runs Clone-to-Onboard Discovery. |
@@ -100,7 +100,7 @@ db_path = ".akashic/vault_index.db"
 okf_version = "0.2"
 
 [lint]
-enabled_rules = ["L001", "L002", "L003", "L004", "L005", "L006", "L007", "L008", "L009", "L010", "L011"]
+enabled_rules = ["L001", "L002", "L003", "L004", "L005", "L006", "L007", "L008", "L009", "L010", "L011", "L013"]
 strict_forward_only = true
 
 [embedding]
@@ -111,7 +111,7 @@ dimensions = 768
 
 [engine]
 db_path = ".akashic/code_graph.db"
-languages = ["java", "kotlin", "cpp", "rust", "python", "go", "typescript"]
+languages = ["java", "kotlin", "cpp", "rust", "python", "go", "typescript", "gdscript"]
 inferred_similarity_threshold = 0.82
 god_node_degree_threshold = 25
 rrf_k = 60
@@ -150,6 +150,11 @@ akashic vault init --path vault
 
 # Query Current Guidance, lineage, impact, or historical state
 akashic vault query --mode current --node-id INC-123 --scope env=production
+akashic vault query --mode historical --node-id INC-123 --as-of 2026-06-01
+
+# List all guidance in effect for a scope. Superseded nodes are excluded (reported under
+# "stale") even when their status still says current or active.
+akashic vault query --mode current --scope env=production
 
 # Inspect Vault Node frontmatter and Relations
 akashic vault inspect INC-123
@@ -166,19 +171,20 @@ akashic vault reindex --path vault
 
 ### Vault Linting (`akashic lint`)
 
-Check Vault schema invariants (`L001`–`L011`) and custom TOML field rules (`L012`):
+Check Vault schema invariants (`L001`–`L011`, `L013`) and custom TOML field rules (`L012`).
+`L013` reports a node that keeps status `current` or `active` although an active successor supersedes it in its whole scope. It is a warning; `--strict` runs it even when `enabled_rules` omits it, and reports it as an error.
 
 ```bash
 # Run standard lint checks
 akashic lint --vault vault
 
-# Enforce strict forward-only relation rules with JSON output
+# Enforce strict forward-only relation rules and stale-status errors, with JSON output
 akashic lint --vault vault --strict --json
 ```
 
 ### Code Graph Operations (`akashic graph`)
 
-`akashic-engine` parses Java, Kotlin, C++, Rust, Python, Go, and TypeScript with Tree-sitter without calling an LLM.
+`akashic-engine` extracts symbols and edges without calling an LLM. Java, Kotlin, and GDScript (`.gd`, Godot 4) use Tree-sitter. C++, Rust, Python, Go, and TypeScript use a structural fallback parser. For GDScript, each file is a script class (`class_name`, or the file stem), and `preload`/`load`/`extends` paths in `res://` form resolve to that class. Autodiscovery registers `project.godot` as the primary project.
 
 ```bash
 # Index a repository at a specific Git commit
@@ -233,6 +239,11 @@ akashic rca symbolicate --app-id com.example.camera3 --log-file crash.log
 
 # Crystallize verified findings into a Resolution Node
 akashic rca crystallize --run-id <run_id> --summary "Root cause and fix details"
+
+# Export a crystallized, RESOLVED Investigation as an OKF v0.2 ready-for-agent ticket
+# (Agent Brief with sanitized log excerpt, ruled-out hypotheses, and acceptance criteria).
+# Inside the Vault the ticket is written through the lint-gated Plan-then-Apply path.
+akashic rca to-ticket --run-id <run_id> --out vault/tickets/rca-<run_id>.md
 
 # Supersede an obsolete Resolution Node
 akashic rca supersede --old-id RES-100 --new-id RES-101 --reason "Updated permanent fix"

@@ -1,6 +1,7 @@
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 use petgraph::Direction;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 
 use crate::frontmatter::{
@@ -100,6 +101,104 @@ pub fn transitively_supersedes(
     false
 }
 
+/// Returns the active nodes that supersede `idx`, directly or through a chain of successors.
+///
+/// In the forward model a successor declares `successor --supersedes--> predecessor`, so
+/// successors are reached by following incoming `supersedes` edges whose scope overlaps
+/// `query_scope`. The chain is followed through inactive successors too: when B supersedes A
+/// and active C supersedes B, C retires A even after B is marked superseded.
+fn active_successors(graph: &VaultGraph, idx: NodeIndex, query_scope: &Scope) -> Vec<NodeIndex> {
+    let mut successors = Vec::new();
+    let mut queue = VecDeque::from([idx]);
+    let mut visited = HashSet::from([idx]);
+
+    while let Some(curr_idx) = queue.pop_front() {
+        for edge in graph.graph.edges_directed(curr_idx, Direction::Incoming) {
+            if edge.weight().relation_type == RelationType::Supersedes {
+                let succ_idx = edge.source();
+                let edge_sc = if edge.weight().scope.is_empty() {
+                    &graph.graph[succ_idx].frontmatter.scope
+                } else {
+                    &edge.weight().scope
+                };
+
+                if scopes_overlap(edge_sc, query_scope) && visited.insert(succ_idx) {
+                    successors.push(succ_idx);
+                    queue.push_back(succ_idx);
+                }
+            }
+        }
+    }
+
+    successors.retain(|&succ_idx| {
+        let doc = &graph.graph[succ_idx];
+        doc.frontmatter.status.is_active() && scopes_overlap(&doc.frontmatter.scope, query_scope)
+    });
+    successors
+}
+
+/// A node whose status claims it is active, but which current guidance excludes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaleGuidance {
+    pub node: NodeSummary,
+    /// `superseded` (an active successor retires it) or `supersession_cycle` (abstained).
+    pub reason: String,
+    /// The active successors (for `superseded`) or the cycle members (for `supersession_cycle`).
+    pub superseded_by: Vec<String>,
+}
+
+/// All guidance in effect for a scope: the answer to `current` mode without a seed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurrentGuidanceList {
+    pub mode: String,
+    pub query_scope: Scope,
+    /// Nodes with an active status, in scope, that no active successor supersedes. Sorted by id.
+    pub current: Vec<NodeSummary>,
+    /// Nodes with an active status that are excluded from `current`. Sorted by id.
+    pub stale: Vec<StaleGuidance>,
+}
+
+/// Lists the guidance that is in effect for `scope`.
+///
+/// A node is current when its status is active (`active`, `current`, `resolved`, `stable`), its
+/// scope overlaps the query scope, and no active successor supersedes it (see
+/// [`query_current`]). Status alone is not trusted: a node that still says `current` but has an
+/// active successor goes to `stale`, so that agents do not act on retired guidance.
+pub fn list_current(graph: &VaultGraph, scope: Option<&Scope>) -> CurrentGuidanceList {
+    let empty_scope = Scope::new();
+    let query_scope = scope.unwrap_or(&empty_scope);
+    let cycles = graph.find_cycles(&[RelationType::Supersedes]);
+
+    let mut current = Vec::new();
+    let mut stale = Vec::new();
+    for idx in graph.graph.node_indices() {
+        let doc = &graph.graph[idx];
+        if !doc.frontmatter.status.is_active() || !scopes_overlap(&doc.frontmatter.scope, query_scope) {
+            continue;
+        }
+        if let Some(cycle) = cycles.iter().find(|c| c.contains(&doc.frontmatter.id)) {
+            stale.push(StaleGuidance {
+                node: NodeSummary::from(doc),
+                reason: "supersession_cycle".to_string(),
+                superseded_by: cycle.clone(),
+            });
+            continue;
+        }
+        let successors = active_successors(graph, idx, query_scope);
+        if successors.is_empty() {
+            current.push(NodeSummary::from(doc));
+        } else {
+            let mut ids: Vec<String> = successors.iter().map(|&s| graph.graph[s].frontmatter.id.clone()).collect();
+            ids.sort();
+            stale.push(StaleGuidance { node: NodeSummary::from(doc), reason: "superseded".to_string(), superseded_by: ids });
+        }
+    }
+    current.sort_by(|a, b| a.id.cmp(&b.id));
+    stale.sort_by(|a, b| a.node.id.cmp(&b.node.id));
+
+    CurrentGuidanceList { mode: "current".to_string(), query_scope: query_scope.clone(), current, stale }
+}
+
 /// Executes a universal graph query according to the requested mode.
 pub fn query(
     graph: &VaultGraph,
@@ -192,43 +291,8 @@ pub fn query_current(
         }
     }
 
-    // 2. Discover all active successors that supersede the seed (incoming supersedes edges)
-    // In our forward model: successor --supersedes--> predecessor.
-    // So successors are reachable by following incoming supersedes edges.
-    let mut successor_indices = Vec::new();
-    let mut queue = VecDeque::new();
-    let mut visited = HashSet::new();
-
-    queue.push_back(seed_idx);
-    visited.insert(seed_idx);
-
-    while let Some(curr_idx) = queue.pop_front() {
-        for edge in graph.graph.edges_directed(curr_idx, Direction::Incoming) {
-            if edge.weight().relation_type == RelationType::Supersedes {
-                let succ_idx = edge.source();
-                let edge_sc = if edge.weight().scope.is_empty() {
-                    &graph.graph[succ_idx].frontmatter.scope
-                } else {
-                    &edge.weight().scope
-                };
-
-                if scopes_overlap(edge_sc, query_scope) && visited.insert(succ_idx) {
-                    successor_indices.push(succ_idx);
-                    queue.push_back(succ_idx);
-                }
-            }
-        }
-    }
-
-    // Filter to active candidates
-    let mut active_candidates: Vec<NodeIndex> = successor_indices
-        .into_iter()
-        .filter(|&idx| {
-            let doc = &graph.graph[idx];
-            doc.frontmatter.status.is_active()
-                && scopes_overlap(&doc.frontmatter.scope, query_scope)
-        })
-        .collect();
+    // 2. Discover all active successors that supersede the seed
+    let mut active_candidates = active_successors(graph, seed_idx, query_scope);
 
     // If no active successors were found, check if the seed itself is active
     let seed_doc = &graph.graph[seed_idx];

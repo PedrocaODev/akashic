@@ -168,6 +168,21 @@ pub fn scan_repository(repo_path: &Path) -> Result<(RepositoryRecord, Vec<Packag
                         }
                     }
                 }
+            } else if name == "project.godot" {
+                if let Some(project_id) = fs::read_to_string(entry.path()).ok().as_deref().and_then(godot_project_id) {
+                    if primary_app_id.is_empty() {
+                        primary_app_id = project_id.clone();
+                    }
+                    packages.push(PackageMapEntry {
+                        package_id: project_id,
+                        repo_name: repo_name.clone(),
+                        source_type: "godot_project".to_string(),
+                        module_gradle_path: path_str.clone(),
+                        role_priority: 1,
+                        flavor_name: String::new(),
+                        is_primary_app: true,
+                    });
+                }
             } else if name.ends_with(".java") || name.ends_with(".kt") {
                 if let Ok(content) = fs::read_to_string(entry.path()) {
                     for line in content.lines() {
@@ -220,6 +235,39 @@ pub fn scan_repository(repo_path: &Path) -> Result<(RepositoryRecord, Vec<Packag
     };
     
     Ok((repo_record, packages))
+}
+
+/// Lowercases `s` and replaces each run of non-alphanumeric characters with one `-`, without
+/// leading or trailing `-` (`"Prototype One!"` becomes `prototype-one`).
+pub fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.truncate(out.trim_end_matches('-').len());
+    out
+}
+
+/// Returns a package identifier for a Godot project from its `project.godot` content.
+///
+/// The identifier is the `[application]` `config/name` value, lowercased, with each run of
+/// non-alphanumeric characters replaced by `-` (`"Prototype One"` becomes `prototype-one`).
+/// Returns `None` when the project has no name.
+pub fn godot_project_id(project_godot: &str) -> Option<String> {
+    let mut in_application = false;
+    for line in project_godot.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_application = line == "[application]";
+        } else if in_application && let Some(value) = line.strip_prefix("config/name=") {
+            let id = slugify(value.trim().trim_matches('"'));
+            return (!id.is_empty()).then_some(id);
+        }
+    }
+    None
 }
 
 pub fn discover_and_index_repository(store: &GraphStore, repo_path: &Path) -> Result<(RepositoryRecord, Vec<PackageMapEntry>)> {

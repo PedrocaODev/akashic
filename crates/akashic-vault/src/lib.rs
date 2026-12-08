@@ -558,4 +558,39 @@ status: Active
         let written = write_vault_node(dir.path(), "resolutions", &res).unwrap();
         assert!(written.exists());
     }
+
+    #[test]
+    fn test_list_current_excludes_superseded_and_archived_nodes() {
+        let dir = tempdir().unwrap();
+        let note = |id: &str, status: &str, extra: &str| {
+            format!("---\nid: {id}\ntitle: {id}\ntype: decision\nstatus: {status}\nvalid_from: \"2026-01-01\"\n{extra}---\n# {id}\n")
+        };
+        let supersedes = |target: &str| format!("relations:\n  - type: supersedes\n    target: {target}\n");
+        // v1 (stale `current`) <- v2 (superseded) <- v3 (active): v3 retires v1 through v2.
+        fs::write(dir.path().join("v1.md"), note("v1", "current", "")).unwrap();
+        fs::write(dir.path().join("v2.md"), note("v2", "superseded", &supersedes("v1"))).unwrap();
+        fs::write(dir.path().join("v3.md"), note("v3", "active", &supersedes("v2"))).unwrap();
+        // A draft successor does not retire `keep`.
+        fs::write(dir.path().join("keep.md"), note("keep", "active", "")).unwrap();
+        fs::write(dir.path().join("proposal.md"), note("proposal", "draft", &supersedes("keep"))).unwrap();
+        fs::write(dir.path().join("old.md"), note("old", "archived", "")).unwrap();
+        fs::write(dir.path().join("staging.md"), note("staging", "active", "scope:\n  env: staging\n")).unwrap();
+
+        let graph = VaultGraph::from_dir(dir.path()).unwrap();
+        let ids = |list: &CurrentGuidanceList| list.current.iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+
+        let all = list_current(&graph, None);
+        assert_eq!(ids(&all), vec!["keep", "staging", "v3"]);
+        assert_eq!(all.stale.len(), 1);
+        assert_eq!(all.stale[0].node.id, "v1");
+        assert_eq!(all.stale[0].reason, "superseded");
+        assert_eq!(all.stale[0].superseded_by, vec!["v3"]);
+
+        let production: Scope = [("env".to_string(), "production".to_string())].into();
+        assert_eq!(ids(&list_current(&graph, Some(&production))), vec!["keep", "v3"]);
+
+        // The seeded query agrees with the list.
+        let packet = query_current(&graph, "v1", None).unwrap();
+        assert_eq!(packet.current_packet.unwrap().active_guidance_id.as_deref(), Some("v3"));
+    }
 }

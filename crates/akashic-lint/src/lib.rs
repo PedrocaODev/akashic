@@ -1,9 +1,9 @@
 use akashic_vault::{
-    scopes_overlap, serde_yaml, NodeStatus, NodeType, ParsedDocument, RelationType, VaultConfig,
+    scope_covers, scopes_overlap, serde_yaml, NodeStatus, NodeType, ParsedDocument, RelationType, VaultConfig,
     VaultGraph,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use thiserror::Error;
 
@@ -136,6 +136,9 @@ impl LintReport {
 pub struct LintConfig {
     pub enabled_rules: Vec<String>,
     pub strict_forward_only: bool,
+    /// Set by `akashic lint --strict`: always runs L013 and reports its issues as errors.
+    #[serde(default)]
+    pub strict: bool,
     #[serde(default)]
     pub custom_fields: HashMap<String, String>,
     #[serde(default)]
@@ -158,8 +161,10 @@ impl Default for LintConfig {
                 "L010".into(),
                 "L011".into(),
                 "L012".into(),
+                "L013".into(),
             ],
             strict_forward_only: true,
+            strict: false,
             custom_fields: HashMap::new(),
             custom_field_rules: BTreeMap::new(),
         }
@@ -729,6 +734,35 @@ pub fn lint_vault_with_config<C: AsLintConfig>(graph: &VaultGraph, config: C) ->
         }
     }
 
+    // L013: Stale current guidance. A node keeps status 'current' or 'active' although an active
+    // successor supersedes it in a scope that covers the node's whole scope.
+    if config.strict || config.enabled_rules.contains(&"L013".to_string()) {
+        let severity = if config.strict { Severity::Error } else { Severity::Warning };
+        for doc in graph.graph.node_weights() {
+            if !matches!(doc.frontmatter.status, NodeStatus::Current | NodeStatus::Active) {
+                continue;
+            }
+            let successors = covering_active_successors(graph, doc);
+            if successors.is_empty() {
+                continue;
+            }
+            issues.push(LintIssue {
+                code: "L013".to_string(),
+                severity,
+                message: format!(
+                    "Node '{}' has status '{}' but is superseded by active successor(s) {:?}; current-guidance queries exclude it",
+                    doc.frontmatter.id, doc.frontmatter.status, successors
+                ),
+                node_id: Some(doc.frontmatter.id.clone()),
+                path: Some(doc.relative_path.clone()),
+                remediation: Some(format!(
+                    "Set 'status: superseded' and 'valid_until' on '{}', or narrow the scope of the 'supersedes' relation",
+                    doc.frontmatter.id
+                )),
+            });
+        }
+    }
+
     issues.sort_by(|a, b| {
         a.severity
             .cmp(&b.severity)
@@ -739,6 +773,37 @@ pub fn lint_vault_with_config<C: AsLintConfig>(graph: &VaultGraph, config: C) ->
     });
 
     LintReport::new(issues)
+}
+
+/// Returns the sorted ids of active nodes that supersede `doc`, directly or through a chain.
+///
+/// The chain is followed through successors of any status, like `vault query --mode current`:
+/// when B supersedes A and active C supersedes B, C retires A even after B is marked
+/// superseded. Every hop must cover `doc`'s whole scope, so a supersession limited to part of
+/// that scope does not count.
+fn covering_active_successors(graph: &VaultGraph, doc: &ParsedDocument) -> Vec<String> {
+    let scope = &doc.frontmatter.scope;
+    let mut found = Vec::new();
+    let mut visited = HashSet::from([doc.frontmatter.id.clone()]);
+    let mut queue = VecDeque::from([doc.frontmatter.id.clone()]);
+    while let Some(id) = queue.pop_front() {
+        for edge in graph.incoming_edges(&id) {
+            if edge.relation_type != RelationType::Supersedes {
+                continue;
+            }
+            let Some(succ) = graph.get_node(&edge.source) else { continue };
+            let hop_scope = if edge.scope.is_empty() { &succ.frontmatter.scope } else { &edge.scope };
+            if !scope_covers(hop_scope, scope) || !visited.insert(succ.frontmatter.id.clone()) {
+                continue;
+            }
+            if succ.frontmatter.status.is_active() {
+                found.push(succ.frontmatter.id.clone());
+            }
+            queue.push_back(succ.frontmatter.id.clone());
+        }
+    }
+    found.sort();
+    found
 }
 
 fn validate_custom_field(
@@ -1368,5 +1433,106 @@ environment: production
         assert!(!l012_issues
             .iter()
             .any(|i| i.node_id.as_deref() == Some("note-concept-valid")));
+    }
+
+    fn write_l013_vault(root: &std::path::Path, successor_status: &str, supersedes_scope: &str) {
+        let old = r#"---
+id: old-guidance
+title: Old Guidance
+type: decision
+status: current
+valid_from: "2025-01-01"
+scope:
+  env: production
+---
+# Old
+"#;
+        let new = format!(
+            r#"---
+id: new-guidance
+title: New Guidance
+type: decision
+status: {successor_status}
+valid_from: "2026-01-01"
+relations:
+  - type: supersedes
+    target: old-guidance
+    evidence: "https://example.com/ev"{supersedes_scope}
+---
+# New
+"#
+        );
+        fs::write(root.join("old.md"), old).unwrap();
+        fs::write(root.join("new.md"), new).unwrap();
+    }
+
+    fn l013(report: &LintReport) -> Vec<&LintIssue> {
+        report.issues.iter().filter(|i| i.code == "L013").collect()
+    }
+
+    #[test]
+    fn test_l013_superseded_node_still_marked_current() {
+        let dir = tempdir().unwrap();
+        write_l013_vault(dir.path(), "active", "");
+        let graph = VaultGraph::from_dir(dir.path()).unwrap();
+
+        let report = lint_vault(&graph);
+        let issues = l013(&report);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].severity, Severity::Warning);
+        assert_eq!(issues[0].node_id.as_deref(), Some("old-guidance"));
+        assert!(issues[0].message.contains("new-guidance"));
+
+        // --strict escalates the stale status to an error, and runs L013 even when a
+        // project config omits it from enabled_rules.
+        let mut strict = LintConfig::default();
+        strict.enabled_rules.retain(|r| r != "L013");
+        strict.strict = true;
+        let report = lint_vault_with_config(&graph, &strict);
+        assert_eq!(l013(&report)[0].severity, Severity::Error);
+        assert!(!report.valid);
+    }
+
+    #[test]
+    fn test_l013_ignores_inactive_successors_and_partial_scope() {
+        let dir = tempdir().unwrap();
+        write_l013_vault(dir.path(), "draft", "");
+        let graph = VaultGraph::from_dir(dir.path()).unwrap();
+        assert!(l013(&lint_vault(&graph)).is_empty(), "a draft successor does not retire its predecessor");
+
+        let dir = tempdir().unwrap();
+        // Supersession limited to one region leaves the production-wide node current elsewhere.
+        write_l013_vault(dir.path(), "active", "\n    scope:\n      env: production\n      region: eu");
+        let graph = VaultGraph::from_dir(dir.path()).unwrap();
+        assert!(l013(&lint_vault(&graph)).is_empty());
+
+        let dir = tempdir().unwrap();
+        write_l013_vault(dir.path(), "active", "\n    scope:\n      env: production");
+        let graph = VaultGraph::from_dir(dir.path()).unwrap();
+        assert_eq!(l013(&lint_vault(&graph)).len(), 1, "a scope equal to the predecessor's covers it");
+    }
+
+    #[test]
+    fn test_l013_follows_supersession_chains_through_inactive_successors() {
+        let dir = tempdir().unwrap();
+        let note = |id: &str, status: &str, supersedes: &str| {
+            let rel = if supersedes.is_empty() {
+                String::new()
+            } else {
+                format!("relations:\n  - type: supersedes\n    target: {supersedes}\n    evidence: \"https://example.com/ev\"\n")
+            };
+            format!("---\nid: {id}\ntitle: {id}\ntype: decision\nstatus: {status}\nvalid_from: \"2026-01-01\"\n{rel}---\n# {id}\n")
+        };
+        // v1 (stale current) <- v2 (superseded) <- v3 (active)
+        fs::write(dir.path().join("v1.md"), note("v1", "current", "")).unwrap();
+        fs::write(dir.path().join("v2.md"), note("v2", "superseded", "v1")).unwrap();
+        fs::write(dir.path().join("v3.md"), note("v3", "active", "v2")).unwrap();
+        let graph = VaultGraph::from_dir(dir.path()).unwrap();
+
+        let report = lint_vault(&graph);
+        let issues = l013(&report);
+        assert_eq!(issues.len(), 1, "{issues:#?}");
+        assert_eq!(issues[0].node_id.as_deref(), Some("v1"));
+        assert!(issues[0].message.contains("\"v3\""));
     }
 }

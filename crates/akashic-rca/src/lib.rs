@@ -4,6 +4,7 @@ pub mod stage4;
 pub mod store;
 pub mod symbol_cache;
 pub mod symbolicator;
+pub mod ticket;
 
 pub use curation::{
     BlastRadiusContext, CurationGate, CurationIssue, CurationReport, CurationSeverity,
@@ -23,6 +24,7 @@ pub use store::{
     WorkflowRunRecord,
 };
 pub use symbol_cache::SymbolCache;
+pub use ticket::{build_agent_ticket, render_agent_ticket, AgentTicket};
 pub use symbolicator::{
     compute_crash_signature, parse_stack_trace, symbolicate_crash, symbolicate_with_cache,
     CodeGraphStore, EngineSymbolResolver, FrameKind, InMemorySymbolResolver, ResolvedRepoTarget,

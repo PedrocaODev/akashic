@@ -16,6 +16,7 @@ pub fn evaluate_file_significance(
     if file_path.contains(".git/") || file_path.contains(".akashic/") 
         || file_path.contains("build/") || file_path.contains("target/")
         || file_path.contains("node_modules/") || file_path.contains(".gradle/")
+        || file_path.contains(".godot/")
         || file_path.ends_with(".md") || file_path.ends_with(".txt")
         || file_path.ends_with(".json") || file_path.ends_with(".lock") {
         return SignificanceVerdict::ExcludedPath;

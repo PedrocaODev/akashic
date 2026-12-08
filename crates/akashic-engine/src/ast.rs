@@ -14,12 +14,14 @@ pub enum SupportedLanguage {
     Go,
     C,
     Cpp,
+    GDScript,
 }
 
 impl SupportedLanguage {
     pub fn from_path(path: &str) -> Option<Self> {
         if path.ends_with(".java") { Some(Self::Java) }
         else if path.ends_with(".kt") { Some(Self::Kotlin) }
+        else if path.ends_with(".gd") { Some(Self::GDScript) }
         else if path.ends_with(".rs") { Some(Self::Rust) }
         else if path.ends_with(".py") { Some(Self::Python) }
         else if path.ends_with(".ts") || path.ends_with(".tsx") { Some(Self::TypeScript) }
@@ -41,6 +43,7 @@ impl SupportedLanguage {
             "go" => Some(Self::Go),
             "c" => Some(Self::C),
             "cpp" | "c++" => Some(Self::Cpp),
+            "gdscript" | "gd" => Some(Self::GDScript),
             _ => None,
         }
     }
@@ -56,6 +59,7 @@ impl SupportedLanguage {
             Self::Go => "Go",
             Self::C => "C",
             Self::Cpp => "Cpp",
+            Self::GDScript => "GDScript",
         }
     }
 }
@@ -361,6 +365,247 @@ fn walk_kotlin<'a>(
     }
 }
 
+/// Per-file constants shared by every GDScript extraction step.
+struct GdFile<'s> {
+    source: &'s str,
+    repo_name: &'s str,
+    file_path: &'s str,
+    commit_sha: &'s str,
+}
+
+/// The enclosing class (script or inner class) and function of a GDScript node.
+#[derive(Clone)]
+struct GdScope {
+    class_name: String,
+    class_id: String,
+    fn_id: Option<String>,
+}
+
+impl GdScope {
+    /// The symbol that owns references found at the current position.
+    fn owner_id(&self) -> &str {
+        self.fn_id.as_deref().unwrap_or(&self.class_id)
+    }
+}
+
+impl GdFile<'_> {
+    fn member_id(&self, scope: &GdScope, member: &str) -> String {
+        format!("{}::{}::{}.{}", self.repo_name, self.file_path, scope.class_name, member)
+    }
+
+    fn symbol(&self, id: &str, name: &str, kind: &str, signature: String, node: &tree_sitter::Node) -> CodeSymbol {
+        CodeSymbol {
+            id: id.to_string(),
+            repo_name: self.repo_name.to_string(),
+            file_path: self.file_path.to_string(),
+            symbol_name: name.to_string(),
+            kind: kind.to_string(),
+            signature,
+            // GDScript has no access modifiers; a leading underscore marks members as private by convention.
+            visibility: if name.starts_with('_') { "private" } else { "public" }.to_string(),
+            start_line: node.start_position().row + 1,
+            end_line: node.end_position().row + 1,
+            doc_comment: String::new(),
+            community_id: None,
+            commit_sha: self.commit_sha.to_string(),
+        }
+    }
+}
+
+fn gd_edge(source_id: &str, target_id: String, edge_type: &str, evidence: &str) -> CodeEdge {
+    CodeEdge {
+        source_id: source_id.to_string(),
+        target_id,
+        edge_type: edge_type.to_string(),
+        confidence_tier: ConfidenceTier::Extracted,
+        confidence_score: 1.0,
+        evidence: evidence.to_string(),
+    }
+}
+
+/// Returns the content of a `string` / `string_name` literal without quotes or the `&` prefix.
+fn gd_string_literal(node: &tree_sitter::Node, source: &str) -> String {
+    get_text(node, source)
+        .trim_start_matches('&')
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_string()
+}
+
+/// Returns the first string literal argument of a `call` node (e.g. the path in `preload("res://a.gd")`).
+fn gd_first_string_arg(call: &tree_sitter::Node, source: &str) -> Option<String> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let first = args.named_children(&mut cursor).find(|c| c.kind() != "comment")?;
+    matches!(first.kind(), "string" | "string_name").then(|| gd_string_literal(&first, source))
+}
+
+/// Returns the class named by an `extends_statement`: a class identifier or a `res://` script path.
+fn gd_extends_target(node: &tree_sitter::Node, source: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    let target = node.named_children(&mut cursor).find(|c| matches!(c.kind(), "type" | "string"))?;
+    Some(if target.kind() == "string" { gd_string_literal(&target, source) } else { get_text(&target, source).to_string() })
+}
+
+/// Returns declared parameter types; untyped and inferred (`:=`) parameters are `Variant`.
+fn gd_param_types(node: &tree_sitter::Node, source: &str) -> Vec<String> {
+    let Some(params) = node.child_by_field_name("parameters") else { return Vec::new() };
+    let mut cursor = params.walk();
+    params
+        .named_children(&mut cursor)
+        .filter(|p| p.kind() != "comment")
+        .map(|p| match p.child_by_field_name("type") {
+            Some(t) if t.kind() == "type" => get_text(&t, source).to_string(),
+            _ => "Variant".to_string(),
+        })
+        .collect()
+}
+
+/// Returns the declaration header text: from the node start up to its body, without the trailing `:`.
+fn gd_header(node: &tree_sitter::Node, source: &str) -> String {
+    let end = node.child_by_field_name("body").map(|b| b.start_byte()).unwrap_or(node.end_byte());
+    let header = source[node.start_byte()..end].trim().trim_end_matches(':').trim_end();
+    header.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// Extracts the script class of a `.gd` file, then walks its members.
+///
+/// Every GDScript file is a class. Its name is the `class_name` when declared, else the file stem.
+fn extract_gdscript(file: &GdFile, root: tree_sitter::Node, symbols: &mut Vec<CodeSymbol>, edges: &mut Vec<CodeEdge>) {
+    let mut declared_name = None;
+    let mut extends = None;
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "class_name_statement" => {
+                declared_name = child.child_by_field_name("name").map(|n| get_text(&n, file.source).to_string());
+                if let Some(ext) = child.child_by_field_name("extends") {
+                    extends = gd_extends_target(&ext, file.source);
+                }
+            }
+            "extends_statement" => extends = gd_extends_target(&child, file.source),
+            _ => {}
+        }
+    }
+
+    let (name, kind) = match declared_name {
+        Some(n) => (n, "class_name_statement"),
+        None => {
+            let stem = std::path::Path::new(file.file_path).file_stem().map(|s| s.to_string_lossy().to_string());
+            (stem.unwrap_or_else(|| file.file_path.to_string()), "script")
+        }
+    };
+    let mut signature = if kind == "script" { format!("script {}", name) } else { format!("class_name {}", name) };
+    if let Some(ref target) = extends {
+        signature.push_str(&format!(" extends {}", target));
+    }
+
+    let class_id = format!("{}::{}::{}", file.repo_name, file.file_path, name);
+    let mut script = file.symbol(&class_id, &name, kind, signature, &root);
+    script.visibility = "public".to_string();
+    script.start_line = 1;
+    symbols.push(script);
+    if let Some(target) = extends {
+        edges.push(gd_edge(&class_id, target, "INHERITS", "extends"));
+    }
+
+    let scope = GdScope { class_name: name, class_id, fn_id: None };
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        walk_gdscript(child, file, &scope, symbols, edges);
+    }
+}
+
+fn walk_gdscript(node: tree_sitter::Node, file: &GdFile, scope: &GdScope, symbols: &mut Vec<CodeSymbol>, edges: &mut Vec<CodeEdge>) {
+    let source = file.source;
+    let mut child_scope = None;
+
+    match node.kind() {
+        "class_definition" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let name = get_text(&name_node, source);
+                let id = format!("{}::{}::{}", file.repo_name, file.file_path, name);
+                symbols.push(file.symbol(&id, name, "class_definition", gd_header(&node, source), &node));
+                if let Some(target) = node.child_by_field_name("extends").and_then(|e| gd_extends_target(&e, source)) {
+                    edges.push(gd_edge(&id, target, "INHERITS", "extends"));
+                }
+                child_scope = Some(GdScope { class_name: name.to_string(), class_id: id, fn_id: None });
+            }
+        }
+        "function_definition" | "constructor_definition" => {
+            let name = match node.child_by_field_name("name") {
+                Some(n) => get_text(&n, source),
+                None => "_init",
+            };
+            let types = gd_param_types(&node, source);
+            let id = file.member_id(scope, &format!("{}({})#{}", name, types.join(","), types.len()));
+            symbols.push(file.symbol(&id, name, node.kind(), gd_header(&node, source), &node));
+            child_scope = Some(GdScope { fn_id: Some(id), ..scope.clone() });
+        }
+        "signal_statement" | "const_statement" | "enum_definition" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let name = get_text(&name_node, source);
+                symbols.push(file.symbol(&file.member_id(scope, name), name, node.kind(), gd_header(&node, source), &node));
+            }
+        }
+        "call" => {
+            let callee = node.named_child(0).filter(|c| c.kind() == "identifier").map(|c| get_text(&c, source));
+            match callee {
+                Some(loader @ ("preload" | "load")) => {
+                    if let Some(path) = gd_first_string_arg(&node, source) {
+                        edges.push(gd_edge(scope.owner_id(), path, "IMPORTS", loader));
+                    }
+                }
+                Some("emit_signal") => {
+                    if let Some(signal) = gd_first_string_arg(&node, source) {
+                        edges.push(gd_edge(scope.owner_id(), signal, "EMITS", "emit_signal"));
+                    }
+                }
+                Some("super") | None => {}
+                Some(name) => edges.push(gd_edge(scope.owner_id(), name.to_string(), "CALLS", "call")),
+            }
+        }
+        // Type annotations on parameters, return values, and variables: `target: Player`,
+        // `-> Health`, `var items: Array[Item]`. `extends` types are INHERITS edges instead.
+        "type" if node.parent().is_none_or(|p| p.kind() != "extends_statement") => {
+            let mut stack = vec![node];
+            while let Some(n) = stack.pop() {
+                let name = get_text(&n, source);
+                // Lowercase names are built-in primitives (`int`, `float`, `bool`, `void`).
+                if n.kind() == "identifier" && name.starts_with(char::is_uppercase) {
+                    edges.push(gd_edge(scope.owner_id(), name.to_string(), "REFERENCES", "type"));
+                }
+                let mut cursor = n.walk();
+                stack.extend(n.named_children(&mut cursor));
+            }
+        }
+        "attribute" => {
+            // `receiver.method()` chains: each `attribute_call` is preceded by its receiver.
+            let mut cursor = node.walk();
+            let mut receiver: Option<tree_sitter::Node> = None;
+            for part in node.named_children(&mut cursor) {
+                if part.kind() == "attribute_call" {
+                    let method = part.named_child(0).filter(|c| c.kind() == "identifier").map(|c| get_text(&c, source));
+                    let receiver_name = receiver.filter(|r| r.kind() == "identifier").map(|r| get_text(&r, source));
+                    match (method, receiver_name) {
+                        (Some("emit"), Some(signal)) => edges.push(gd_edge(scope.owner_id(), signal.to_string(), "EMITS", "emit")),
+                        (Some("new"), Some(class)) => edges.push(gd_edge(scope.owner_id(), class.to_string(), "CALLS", "new")),
+                        (Some(m), _) => edges.push(gd_edge(scope.owner_id(), m.to_string(), "CALLS", "attribute_call")),
+                        (None, _) => {}
+                    }
+                }
+                receiver = Some(part);
+            }
+        }
+        _ => {}
+    }
+
+    let scope = child_scope.as_ref().unwrap_or(scope);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_gdscript(child, file, scope, symbols, edges);
+    }
+}
+
 pub fn extract_file_graph<S: SanitizerProfile>(
     repo_name: &str,
     file_path: &str,
@@ -384,6 +629,14 @@ pub fn extract_file_graph<S: SanitizerProfile>(
         parser.set_language(&tree_sitter_kotlin::LANGUAGE.into()).unwrap();
         let tree = parser.parse(&sanitized_source, None).unwrap();
         walk_kotlin(tree.root_node(), &sanitized_source, repo_name, file_path, commit_sha, "".to_string(), None, &mut symbols, &mut edges);
+    } else if language == SupportedLanguage::GDScript {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tree_sitter_gdscript::LANGUAGE.into())?;
+        let tree = parser
+            .parse(&sanitized_source, None)
+            .ok_or_else(|| anyhow::anyhow!("GDScript parse failed for {}", file_path))?;
+        let file = GdFile { source: &sanitized_source, repo_name, file_path, commit_sha };
+        extract_gdscript(&file, tree.root_node(), &mut symbols, &mut edges);
     } else {
         // Fallback structural regex parser
         let re_struct = Regex::new(r"(?m)^\s*(?:pub\s+|export\s+)?(?:struct|class|interface|trait)\s+([a-zA-Z0-9_]+)").unwrap();
@@ -498,9 +751,44 @@ pub fn resolve_intra_repo_edges(symbols: &[CodeSymbol], edges: &mut Vec<CodeEdge
         }
     }
     
+    let res_index = res_path_index(symbols);
+
     for edge in edges.iter_mut() {
-        if let Some(resolved_id) = name_to_id.get(&edge.target_id) {
+        if let Some(res_path) = edge.target_id.strip_prefix("res://") {
+            if let Some(Some(id)) = res_index.get(res_path) {
+                edge.target_id = id.to_string();
+            }
+        } else if let Some(resolved_id) = name_to_id.get(&edge.target_id) {
             edge.target_id = resolved_id.clone();
         }
     }
+}
+
+/// Maps each `/`-bounded suffix of a GDScript file path to the script class symbol of that file.
+///
+/// `res://` paths are relative to the directory that holds `project.godot`, which can be below
+/// the repository root. `engine/prototype-1/systems/x.gd` is therefore indexed under its full
+/// path and under `prototype-1/systems/x.gd`, `systems/x.gd`, and `x.gd`. A suffix shared by
+/// several scripts (several Godot projects in one repository) maps to `None` and stays
+/// unresolved.
+fn res_path_index(symbols: &[CodeSymbol]) -> HashMap<&str, Option<&str>> {
+    let mut index: HashMap<&str, Option<&str>> = HashMap::new();
+    let scripts = symbols
+        .iter()
+        .filter(|s| s.file_path.ends_with(".gd") && matches!(s.kind.as_str(), "class_name_statement" | "script"));
+    for script in scripts {
+        let path = script.file_path.as_str();
+        let suffixes = std::iter::once(path).chain(path.match_indices('/').map(|(i, _)| &path[i + 1..]));
+        for suffix in suffixes {
+            index
+                .entry(suffix)
+                .and_modify(|id| {
+                    if *id != Some(script.id.as_str()) {
+                        *id = None;
+                    }
+                })
+                .or_insert(Some(script.id.as_str()));
+        }
+    }
+    index
 }

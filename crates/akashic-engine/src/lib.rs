@@ -60,6 +60,7 @@ impl Default for EngineConfig {
                 "python".into(),
                 "go".into(),
                 "typescript".into(),
+                "gdscript".into(),
             ],
             inferred_similarity_threshold: 0.82,
             god_node_degree_threshold: 25,

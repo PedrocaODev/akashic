@@ -20,16 +20,8 @@ async fn main() -> anyhow::Result<()> {
             VaultCommands::Query(args) => {
                 let vault_path = ctx.resolve_vault_path(None);
                 let graph = vault::VaultGraph::from_dir(&vault_path)?;
-                let scope = vault::Scope::new();
-                let seed_id = args.node_id.as_deref().unwrap_or_default();
-                if !seed_id.is_empty() {
-                    if let Some(_vault_node) = graph.get_node(seed_id) {
-                        // Node confirmed to exist
-                    } else {
-                        anyhow::bail!("Vault Node '{}' not found", seed_id);
-                    }
-                }
-                let res = vault::query::query_current(&graph, seed_id, Some(&scope))?;
+                let scope = parse_scope(args.scope.as_deref());
+                let res = vault_query_json(&graph, &args.mode, args.node_id.as_deref(), &scope, args.as_of.as_deref())?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
             }
             VaultCommands::Inspect(args) => {
@@ -76,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
             let mut config = ctx.config.lint.clone();
             if args.strict {
                 config.strict_forward_only = true;
+                config.strict = true;
             }
             let report = lint::lint_vault_with_config(&graph, &config);
             if args.json {
@@ -309,6 +302,30 @@ async fn main() -> anyhow::Result<()> {
                 }
                 RcaCommands::Supersede(args) => {
                     println!("Superseding {} with {}", args.old_id, args.new_id);
+                }
+                RcaCommands::ToTicket(args) => {
+                    let state_store = rca::store::StateStore::open(&rca_db_path)?;
+                    let ticket = rca::build_agent_ticket(&state_store, &args.run_id, &rca::ticket::today())?;
+                    match args.out {
+                        Some(out) => {
+                            let out = std::path::absolute(PathBuf::from(out))?;
+                            let vault_root = std::path::absolute(&vault_path)?;
+                            if let Ok(rel) = out.strip_prefix(&vault_root) {
+                                // Inside the vault the ticket is a Vault Node: lint-gated Plan-then-Apply (ADR 0004).
+                                vault_write_file(&vault_root, &rel.to_string_lossy(), &ticket.markdown, args.force, Some(&ctx.config))?;
+                            } else {
+                                if out.exists() && !args.force {
+                                    anyhow::bail!("'{}' exists. Use --force to overwrite it", out.display());
+                                }
+                                if let Some(parent) = out.parent() {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                                std::fs::write(&out, &ticket.markdown)?;
+                            }
+                            println!("Wrote ticket {} to {}", ticket.id, out.display());
+                        }
+                        None => print!("{}", ticket.markdown),
+                    }
                 }
                 RcaCommands::Triage => {
                     let state_store = rca::store::StateStore::open(&rca_db_path)?;

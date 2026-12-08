@@ -18,6 +18,7 @@ enabled_rules = [
     "L009",
     "L010",
     "L011",
+    "L013",
 ]
 strict_forward_only = true
 
@@ -34,7 +35,7 @@ timeout_ms = 5000
 
 [engine]
 db_path = ".akashic/code_graph.db"
-languages = ["java", "kotlin", "cpp", "rust", "python", "go", "typescript"]
+languages = ["java", "kotlin", "cpp", "rust", "python", "go", "typescript", "gdscript"]
 inferred_similarity_threshold = 0.82
 god_node_degree_threshold = 25
 rrf_k = 60

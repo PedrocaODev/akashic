@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -14,11 +13,7 @@ use akashic_rca::symbolicator::{
     symbolicate_crash, EngineSymbolResolver, InMemorySymbolResolver, SymbolResolver,
 };
 use akashic_rca::CurationVerdict;
-use akashic_vault::{
-    query::query, query::query_current, query::query_lineage,
-    serialize_document, Frontmatter, NodeStatus, NodeType, QueryMode, Scope,
-    VaultGraph,
-};
+use akashic_vault::{serialize_document, Frontmatter, NodeStatus, NodeType, VaultGraph};
 
 #[derive(Clone, Debug)]
 pub struct AkashicMcpServer {
@@ -104,21 +99,6 @@ fn tool_err(s: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(s.into())])
 }
 
-fn parse_scope(scope_str: Option<&str>) -> Scope {
-    let mut scope = Scope::new();
-    if let Some(raw) = scope_str {
-        if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(raw) {
-            return map;
-        }
-        for part in raw.split(',') {
-            let part = part.trim();
-            if let Some((k, v)) = part.split_once('=') {
-                scope.insert(k.trim().to_string(), v.trim().to_string());
-            }
-        }
-    }
-    scope
-}
 
 // ---------------------------------------------------------------------------
 // Tool parameter schemas
@@ -323,7 +303,7 @@ pub struct RcaCrystallizeParams {
 #[rmcp::tool_router(server_handler)]
 impl AkashicMcpServer {
     // 1. Vault Query
-    #[tool(name = "vault_query", description = "Query vault nodes by mode (current, lineage, impact, historical) and optional scope filter")]
+    #[tool(name = "vault_query", description = "Query vault nodes by mode (current, lineage, impact, historical) and optional scope filter. Without node_id, mode current lists all guidance in effect and excludes superseded nodes")]
     pub async fn vault_query(&self, Parameters(params): Parameters<VaultQueryParams>) -> CallToolResult {
         if !self.vault_path.exists() {
             return tool_err(format!("Vault path '{}' does not exist", self.vault_path.display()));
@@ -333,31 +313,14 @@ impl AkashicMcpServer {
             Err(e) => return tool_err(format!("Failed to load vault graph: {}", e)),
         };
 
-        let scope = parse_scope(params.scope.as_deref());
-        let seed_id = match params.node_id.as_deref() {
-            Some(id) => {
-                if graph.get_node(id).is_none() {
-                    return tool_err(format!("Vault Node '{}' not found", id));
-                }
-                id.to_string()
-            }
-            None => {
-                match graph.node_by_id.keys().next() {
-                    Some(first) => first.clone(),
-                    None => return tool_text("{\"focal_nodes\":[],\"message\":\"Vault is empty\"}"),
-                }
-            }
-        };
+        if let Some(id) = params.node_id.as_deref()
+            && graph.get_node(id).is_none()
+        {
+            return tool_err(format!("Vault Node '{}' not found", id));
+        }
 
-        let res = match params.mode.to_ascii_lowercase().as_str() {
-            "current" => query_current(&graph, &seed_id, Some(&scope)),
-            "lineage" => query_lineage(&graph, &seed_id, Some(&scope)),
-            "impact" => query(&graph, QueryMode::Impact, &seed_id, Some(&scope), None),
-            "historical" => query(&graph, QueryMode::Historical, &seed_id, Some(&scope), None),
-            other => return tool_err(format!("Unsupported query mode '{}'", other)),
-        };
-
-        match res {
+        let scope = crate::parse_scope(params.scope.as_deref());
+        match crate::vault_query_json(&graph, &params.mode, params.node_id.as_deref(), &scope, None) {
             Ok(packet) => tool_ok(&packet),
             Err(e) => tool_err(format!("Vault query failed: {}", e)),
         }
@@ -408,6 +371,7 @@ impl AkashicMcpServer {
         let mut config = self.config.as_ref().map(|c| c.lint.clone()).unwrap_or_default();
         if let Some(strict) = params.strict {
             config.strict_forward_only = strict;
+            config.strict = strict;
         }
 
         let graph = match VaultGraph::from_dir(&target) {

@@ -237,6 +237,45 @@ pub fn vault_apply_plan_with_config(
     Ok(count)
 }
 
+/// Writes one Markdown file into the vault through the lint-gated Plan-then-Apply path (ADR 0004).
+///
+/// `rel_path` is relative to `root`. The file is created, or replaced when `overwrite` is set.
+/// The vault, including the new content, must pass `akashic-lint` with zero errors before
+/// anything is written; a replaced file is backed up under `<root>/.akashic/backups/`.
+pub fn vault_write_file(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+    overwrite: bool,
+    config: Option<&AkashicConfig>,
+) -> anyhow::Result<()> {
+    use vault::migrator::{generate_unified_diff, sha256_hex, ChangeAction, MigrationPlan, PlannedFileChange};
+
+    let target = root.join(rel_path);
+    let (action, before) = if target.exists() {
+        if !overwrite {
+            anyhow::bail!("'{}' exists. Use --force to overwrite it", target.display());
+        }
+        (ChangeAction::Modify, std::fs::read_to_string(&target)?)
+    } else {
+        (ChangeAction::Create, String::new())
+    };
+    let plan = MigrationPlan {
+        plan_version: "1.0.0".to_string(),
+        vault_root: root.to_string_lossy().to_string(),
+        changes: vec![PlannedFileChange {
+            path: rel_path.to_string(),
+            before_sha256: sha256_hex(before.as_bytes()),
+            after_sha256: sha256_hex(content.as_bytes()),
+            action,
+            diff: generate_unified_diff(rel_path, &before, content),
+            new_content: Some(content.to_string()),
+        }],
+    };
+    vault_apply_plan_with_config(root, &plan, config)?;
+    Ok(())
+}
+
 pub fn vault_apply_plan(
     root: &Path,
     plan: &vault::migrator::MigrationPlan,
@@ -261,6 +300,55 @@ pub fn vault_apply(
     let plan_json = std::fs::read_to_string(plan_file)?;
     let plan: vault::migrator::MigrationPlan = serde_json::from_str(&plan_json)?;
     vault_apply_plan_with_config(root, &plan, config)
+}
+
+/// Parses a scope filter given as JSON (`{"env":"production"}`) or as `key=value` pairs
+/// separated by commas (`env=production,system=payments`).
+pub fn parse_scope(scope_str: Option<&str>) -> vault::Scope {
+    let mut scope = vault::Scope::new();
+    if let Some(raw) = scope_str {
+        if let Ok(map) = serde_json::from_str::<vault::Scope>(raw) {
+            return map;
+        }
+        for part in raw.split(',') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                scope.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    scope
+}
+
+/// Runs a vault query for the CLI and the MCP server.
+///
+/// `mode` is `current`, `lineage`, `impact`, or `historical` (case-insensitive). With a seed
+/// node, the result is that mode's context packet. Without a seed, only `current` is
+/// allowed: the result is every node in effect for `scope` ([`vault::query::list_current`]),
+/// with superseded nodes excluded even when their status still says `current` or `active`.
+pub fn vault_query_json(
+    graph: &vault::VaultGraph,
+    mode: &str,
+    node_id: Option<&str>,
+    scope: &vault::Scope,
+    as_of: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let mode = match mode.to_ascii_lowercase().as_str() {
+        "current" => vault::QueryMode::Current,
+        "lineage" => vault::QueryMode::Lineage,
+        "impact" => vault::QueryMode::Impact,
+        "historical" => vault::QueryMode::Historical,
+        other => anyhow::bail!("Unsupported query mode '{}'. Use current, lineage, impact, or historical", other),
+    };
+    let Some(seed) = node_id.filter(|s| !s.trim().is_empty()) else {
+        if mode != vault::QueryMode::Current {
+            anyhow::bail!("--node-id is required for mode '{}'", mode);
+        }
+        return Ok(serde_json::to_value(vault::query::list_current(graph, Some(scope)))?);
+    };
+    if graph.get_node(seed).is_none() {
+        anyhow::bail!("Vault Node '{}' not found", seed);
+    }
+    Ok(serde_json::to_value(vault::query::query(graph, mode, seed, Some(scope), as_of)?)?)
 }
 
 #[derive(Parser, Debug, PartialEq)]
@@ -342,6 +430,9 @@ pub struct VaultQueryArgs {
     pub node_id: Option<String>,
     #[arg(long)]
     pub query: Option<String>,
+    /// Evaluation date (YYYY-MM-DD) for `--mode historical`.
+    #[arg(long)]
+    pub as_of: Option<String>,
 }
 
 #[derive(Args, Debug, PartialEq, Default)]
@@ -555,6 +646,8 @@ pub enum RcaCommands {
     Supersede(RcaSupersedeArgs),
     Start(RcaStartArgs),
     Triage,
+    /// Export a crystallized investigation as an OKF v0.2 `ready-for-agent` ticket (Agent Brief).
+    ToTicket(RcaToTicketArgs),
 }
 
 #[derive(Args, Debug, PartialEq, Default)]
@@ -645,6 +738,18 @@ pub struct RcaSupersedeArgs {
     pub new_id: String,
     #[arg(long)]
     pub reason: Option<String>,
+}
+
+#[derive(Args, Debug, PartialEq, Default)]
+pub struct RcaToTicketArgs {
+    #[arg(long)]
+    pub run_id: String,
+    /// File to write. Without it, the ticket is printed to stdout.
+    #[arg(long, alias = "output", short = 'o')]
+    pub out: Option<String>,
+    /// Overwrite an existing `--out` file.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Args, Debug, PartialEq, Default)]
@@ -763,6 +868,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_vault_write_file_is_lint_gated() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = "---\nid: t1\ntitle: T1\ntype: architecture\nstatus: active\nvalid_from: \"2026-01-01\"\n---\n# T1\n";
+        vault_write_file(dir.path(), "tickets/t1.md", ok, false, None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("tickets/t1.md")).unwrap(), ok);
+
+        let err = vault_write_file(dir.path(), "tickets/t1.md", ok, false, None).unwrap_err();
+        assert!(err.to_string().contains("--force"), "{err}");
+
+        // A broken relation target fails L004, so nothing reaches disk.
+        let broken = "---\nid: t2\ntitle: T2\ntype: architecture\nstatus: active\nvalid_from: \"2026-01-01\"\nrelations:\n  - type: supported_by\n    target: RES-MISSING\n---\n# T2\n";
+        let err = vault_write_file(dir.path(), "tickets/t2.md", broken, false, None).unwrap_err();
+        assert!(err.to_string().contains("lint gate"), "{err}");
+        assert!(!dir.path().join("tickets/t2.md").exists());
+    }
+
+    #[test]
+    fn test_vault_query_json_honors_mode_scope_and_seedless_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = |id: &str, status: &str, extra: &str| {
+            format!("---\nid: {id}\ntitle: {id}\ntype: decision\nstatus: {status}\nvalid_from: \"2026-01-01\"\n{extra}---\n# {id}\n")
+        };
+        std::fs::write(dir.path().join("old.md"), note("old", "current", "")).unwrap();
+        std::fs::write(
+            dir.path().join("new.md"),
+            note("new", "active", "relations:\n  - type: supersedes\n    target: old\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("eu.md"), note("eu", "active", "scope:\n  region: eu\n")).unwrap();
+        let graph = vault::VaultGraph::from_dir(dir.path()).unwrap();
+
+        let all = vault_query_json(&graph, "current", None, &parse_scope(None), None).unwrap();
+        let current: Vec<&str> = all["current"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap()).collect();
+        assert_eq!(current, vec!["eu", "new"]);
+        assert_eq!(all["stale"][0]["node"]["id"], "old");
+
+        let us = vault_query_json(&graph, "CURRENT", None, &parse_scope(Some("region=us")), None).unwrap();
+        assert_eq!(us["current"].as_array().unwrap().len(), 1);
+        let us_json = vault_query_json(&graph, "current", None, &parse_scope(Some(r#"{"region":"us"}"#)), None).unwrap();
+        assert_eq!(us, us_json);
+
+        let lineage = vault_query_json(&graph, "lineage", Some("old"), &parse_scope(None), None).unwrap();
+        assert_eq!(lineage["mode"], "lineage");
+        let err = vault_query_json(&graph, "lineage", None, &parse_scope(None), None).unwrap_err();
+        assert!(err.to_string().contains("--node-id is required"));
+        let err = vault_query_json(&graph, "current", Some("missing"), &parse_scope(None), None).unwrap_err();
+        assert!(err.to_string().contains("Vault Node 'missing' not found"));
+        assert!(vault_query_json(&graph, "bogus", None, &parse_scope(None), None).is_err());
+    }
+
+    #[test]
     fn test_vault_subcommands_parsing() {
         let cli = Cli::try_parse_from(["akashic", "vault", "query", "--mode", "lineage", "--scope", "repo=demo"]).unwrap();
         assert!(matches!(
@@ -861,7 +1017,7 @@ mod tests {
 
         // Defaults should be retained for omitted fields
         assert_eq!(config.vault.okf_version, "0.2");
-        assert_eq!(config.engine.languages, vec!["java", "kotlin", "cpp", "rust", "python", "go", "typescript"]);
+        assert_eq!(config.engine.languages, vec!["java", "kotlin", "cpp", "rust", "python", "go", "typescript", "gdscript"]);
         assert_eq!(config.engine.god_node_degree_threshold, 25);
 
         let ctx = CliRuntimeContext::from_config(config);
